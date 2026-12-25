@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { loadData, saveData } from './data/store';
+import { loadData, saveData, SAMPLE } from './data/store';
 import { cloudEnabled, fetchCloudSite } from './data/cloud';
 import type { SiteData } from './data/types';
 import { useHashRoute, useNow, useReveal, useTheme } from './hooks';
 import { elapsedSince } from './lib/date';
 import { fillDays, toChineseNumber } from './lib/cn';
 import { loadDraft } from './lib/localDraft';
+import { loadCloudCache, saveCloudCache } from './lib/cloudCache';
 import { useCloudSync } from './lib/useCloudSync';
 import { useConnection } from './lib/useConnection';
 import { initNativeUi, registerBackHandler } from './lib/native';
+import { CloudBanner, CloudOutage } from './components/CloudNotice';
 import { Nav } from './components/Nav';
 import { Hero } from './components/Hero';
 import { Timeline } from './components/Timeline';
@@ -31,37 +33,77 @@ import { Heart } from './components/Icons';
 const gateConfig = (gateConfigJson as { gate?: GateConfig }).gate;
 const musicTracks = (musicJson as { tracks?: Track[] }).tracks ?? [];
 
+/** 旧版本在云端读不到时可能会把内置示例写进草稿；它不能冒充“真实缓存” */
+function isBuiltInSample(data: SiteData): boolean {
+  try {
+    return JSON.stringify(data) === JSON.stringify(SAMPLE);
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   // 本地草稿优先：上次没同步成功（或还没同步）的改动不能丢
-  const bootstrap = useRef<{ data?: SiteData; dirty: boolean } | null>(null);
+  const bootstrap = useRef<{
+    data?: SiteData;
+    dirty: boolean;
+    cache: ReturnType<typeof loadCloudCache>;
+    snapshotAt: number | null;
+  } | null>(null);
   if (!bootstrap.current) {
     const draft = loadDraft();
-    bootstrap.current = { data: draft?.data, dirty: draft?.dirty ?? false };
+    const cache = loadCloudCache();
+    const draftIsSnapshot = Boolean(draft && (draft.dirty || !isBuiltInSample(draft.data)));
+    bootstrap.current = {
+      // 没有真实草稿时，云端快照优先于本机旧数据 / 示例
+      data: draftIsSnapshot && draft ? draft.data : cache?.data ?? draft?.data ?? loadData(),
+      dirty: draft?.dirty ?? false,
+      cache,
+      snapshotAt: draftIsSnapshot && draft ? draft.savedAt ?? null : cache?.cachedAt ?? null,
+    };
   }
 
-  const [data, setData] = useState<SiteData>(() => bootstrap.current?.data ?? loadData());
+  // 优先级：真实本机草稿（可能含未同步改动）> 上次云端快照 > 本机旧数据/示例
+  const [data, setData] = useState<SiteData>(
+    () => bootstrap.current?.data ?? bootstrap.current?.cache?.data ?? loadData()
+  );
   const [booting, setBooting] = useState(cloudEnabled);
   const [cloudReady, setCloudReady] = useState(!cloudEnabled);
+  const [retryingCloud, setRetryingCloud] = useState(false);
+  const [cacheAt, setCacheAt] = useState<number | null>(() => bootstrap.current?.snapshotAt ?? null);
   const [unlocked, setUnlocked] = useState(() => !gateNeeded(gateConfig));
   const [theme, toggleTheme] = useTheme();
   const now = useNow(1000);
   const route = useHashRoute();
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [toast, setToast] = useState('');
+  const cloudLoadingRef = useRef(false);
+
+  const cloudOffline = cloudEnabled && !cloudReady && !booting;
+  // 只有“真实草稿”或“成功从云端保存的快照”才允许展示缓存；示例草稿不算
+  const hasSnapshot = cacheAt !== null;
 
   // 配了云端就以云端为准（多个设备共享同一份内容）；本地有未同步改动时以本地为准
   const loadCloud = useCallback(async () => {
-    if (!cloudEnabled) return;
+    if (!cloudEnabled || cloudLoadingRef.current) return;
+    cloudLoadingRef.current = true;
+    setRetryingCloud(true);
     try {
       const cloud = await fetchCloudSite();
+      if (!cloud?.couple) throw new Error('云端还没有保存内容');
+      const at = Date.now();
+      saveCloudCache(cloud, at);
+      setCacheAt(at);
       setCloudReady(true);
       if (bootstrap.current?.dirty) return; // 本地草稿还没传上去，别被云端覆盖
-      if (cloud?.couple) setData(cloud);
+      setData(cloud);
     } catch (err) {
       // 读不到云端就不允许回写，免得用示例数据把云端内容盖掉
       console.warn('[cloud]', err);
       setCloudReady(false);
     } finally {
+      cloudLoadingRef.current = false;
+      setRetryingCloud(false);
       setBooting(false);
     }
   }, []);
@@ -82,6 +124,14 @@ export default function App() {
 
   // 云端同步：自动重试 + 本地草稿兜底
   const sync = useCloudSync(data, cloudEnabled && cloudReady, true, bootstrap.current?.dirty ?? false);
+
+  // 每次保存成功，也刷新一次“最后已知内容”快照
+  useEffect(() => {
+    if (!cloudEnabled || !cloudReady || sync.status !== 'saved') return;
+    const at = Date.now();
+    saveCloudCache(data, at);
+    setCacheAt(at);
+  }, [cloudEnabled, cloudReady, sync.status, data]);
 
   // 一进页面就开始探测云端连通性（口令页阶段也在跑）；连上后如果是开机没读到云端，顺手补一次
   const connection = useConnection(() => {
@@ -126,7 +176,7 @@ export default function App() {
 
   // 注意：unlocked / booting 变化会重新挂载整个站点，观察器必须跟着重新绑定，
   // 否则解锁后所有 data-reveal 元素会一直停在 opacity:0（整页空白）
-  useReveal([data, route, unlocked, booting]);
+  useReveal([data, route, unlocked, booting, cloudReady]);
 
   // Ctrl / Cmd + E 直接进编辑页
   useEffect(() => {
@@ -160,8 +210,8 @@ export default function App() {
 
   // 浏览器标签标题也显示「我们的一百六十五天」，分享出去更好看
   useEffect(() => {
-    document.title = title;
-  }, [title]);
+    document.title = cloudOffline && !hasSnapshot ? '云端暂时连不上' : title;
+  }, [title, cloudOffline, hasSnapshot]);
 
   // 输口令之前，什么都不放出来
   const gateLocked = !unlocked;
@@ -191,6 +241,17 @@ export default function App() {
         <span>正在打开我们的故事…</span>
       </div>
     );
+  } else if (cloudOffline && (route.startsWith('/edit') || !hasSnapshot)) {
+    // 没有缓存时绝不把示例内容冒充成真实记录；编辑页在有缓存时也先拦住，避免改动没同步
+    view = (
+      <CloudOutage
+        mode={hasSnapshot ? 'edit' : 'no-data'}
+        cachedAt={cacheAt}
+        connection={connection}
+        retrying={retryingCloud}
+        onRetry={() => void loadCloud()}
+      />
+    );
   } else if (editing) {
     view = (
       <Editor
@@ -205,6 +266,9 @@ export default function App() {
   } else {
     view = (
       <>
+        {cloudOffline && (
+          <CloudBanner cachedAt={cacheAt} retrying={retryingCloud} onRetry={() => void loadCloud()} />
+        )}
         <Nav title={title} theme={theme} onToggleTheme={toggleTheme} />
         <SideRail />
         <Hero data={data} now={now} title={title} highlight={highlight} />

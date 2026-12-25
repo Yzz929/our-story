@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { saveCloudSite } from '../data/cloud';
+import { cloudErrorText, saveCloudSite } from '../data/cloud';
 import { saveDraft } from './localDraft';
 import type { SiteData } from '../data/types';
 
@@ -74,7 +74,7 @@ export function useCloudSync(
       }
     } catch (e) {
       if (!mountedRef.current) return;
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = cloudErrorText(e);
       setLastError(msg);
       setStatus('error');
       dirtyRef.current = true;

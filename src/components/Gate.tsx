@@ -110,7 +110,7 @@ export function Gate({
         {connection?.state === 'offline' && (
           <p className="gate-net">
             <i aria-hidden="true" />
-            网络有点不稳，正在自动重连…
+            暂时连不上云端，正在自动重试…
           </p>
         )}
       </form>

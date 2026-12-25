@@ -1,0 +1,348 @@
+name: Supabase Keepalive
+
+# 作用：
+#   1) 每 6 小时用仓库里公开的 publishable key 对 Supabase 做两次真实只读查询，避免 Free 项目因久无数据库活动被暂停。
+#   2) 约每 30 天提交一次 .github/keepalive.txt 心跳，避免公开仓库 60 天无提交后 GitHub 自动停用 schedule。
+#      （GITHUB_TOKEN 推送的提交不会触发其他 workflow，但仍是默认分支上的真实提交活动。）
+#
+# 触发：
+#   - schedule：只读 ping 数据库；距上次心跳 >= 30 天时顺带提交心跳。
+#   - workflow_dispatch：默认只读 ping；勾选 heartbeat=true 时额外强制执行一次心跳更新+提交（验收用）。
+#
+# 不新增任何 secret：只用仓库里本来就公开的 cloud-config.json 与 Actions 内置 GITHUB_TOKEN。
+
+on:
+  schedule:
+    # UTC 00:17 / 06:17 / 12:17 / 18:17
+    # = 北京时间 08:17 / 14:17 / 20:17 / 次日 02:17（错开整点，减少 GitHub 调度拥堵）
+    - cron: '17 0,6,12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      heartbeat:
+        description: '强制刷新并提交 .github/keepalive.txt（会向 main 推送 1 个提交）；不勾选则只读 ping 数据库'
+        type: boolean
+        required: false
+        default: false
+
+# 最小权限：读取仓库 + 推送心跳提交。checkout 默认会持久化 GITHUB_TOKEN，供后面的 git push 使用。
+permissions:
+  contents: write
+
+# 串行执行，避免两次运行同时改心跳文件；不取消进行中的运行，保证每次读库都能完成。
+concurrency:
+  group: supabase-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    name: Supabase keepalive
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Ping Supabase with real read-only queries
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+
+          // Supabase 保活：只做真实 SELECT（不写任何数据）。日志只输出 HTTP 状态码、耗时和行数，
+          // 绝不打印 key、请求 URL、查询串、响应体或任何个人内容。
+          const CONFIG_PATH = 'src/data/cloud-config.json';
+          const TIMEOUT_MS = 15_000;
+
+          function log(message) {
+            console.log(`[keepalive] ${message}`);
+          }
+          function logError(message) {
+            console.error(`[keepalive] ${message}`);
+          }
+
+          async function main() {
+            let cfg;
+            try {
+              cfg = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+            } catch (err) {
+              logError(`无法读取或解析 ${CONFIG_PATH}（${err?.name || 'Error'}${err?.code ? `，${err.code}` : ''}）。`);
+              return 1;
+            }
+
+            const url = typeof cfg?.url === 'string' ? cfg.url.trim().replace(/\/+$/, '') : '';
+            const key = typeof cfg?.anonKey === 'string' ? cfg.anonKey.trim() : '';
+            const table = typeof cfg?.table === 'string' ? cfg.table.trim() : '';
+            if (!url || !key || !table) {
+              logError(`${CONFIG_PATH} 缺少 url / anonKey / table 配置。`);
+              return 1;
+            }
+
+            let parsed;
+            try {
+              parsed = new URL(url);
+            } catch {
+              logError(`${CONFIG_PATH} 中的 url 不是合法 URL。`);
+              return 1;
+            }
+            // 与 src/data/cloud.ts 一致：读的是仓库里的公开配置。线上必须是 https；
+            // 仅本地回环地址允许 http（只为离线自测，GitHub Actions 上不会用到）。
+            const loopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(parsed.hostname);
+            if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
+              logError('url 必须使用 https（仅本地回环地址允许 http 自测）。');
+              return 1;
+            }
+
+            // 镜像 src/data/cloud.ts 的 headers()：新 publishable key 只需 apikey 头；
+            // 旧版 JWT anon key（eyJ…）才额外加 Authorization: Bearer。
+            const headers = { apikey: key, Accept: 'application/json' };
+            if (key.startsWith('eyJ')) headers.Authorization = `Bearer ${key}`;
+
+            const checks = [
+              {
+                name: 'A',
+                params: { id: 'eq.1', select: 'id' },
+                valid: (rows) => Array.isArray(rows) && rows.length === 1 && rows[0]?.id === 1,
+                expectation: '恰好 1 行且 id=1',
+              },
+              {
+                name: 'B',
+                params: { select: 'id', limit: '1' },
+                valid: (rows) => Array.isArray(rows) && rows.length === 1 && Number.isInteger(rows[0]?.id),
+                expectation: '1 行且含整数 id',
+              },
+            ];
+
+            let failed = 0;
+            for (const check of checks) {
+              // 查询参数只用于构造请求，不写入日志。
+              const endpoint = new URL(`${url}/rest/v1/${encodeURIComponent(table)}`);
+              for (const [name, value] of Object.entries(check.params)) endpoint.searchParams.set(name, value);
+
+              const startedAt = Date.now();
+              try {
+                const res = await fetch(endpoint, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
+                const ms = Date.now() - startedAt;
+
+                if (!res.ok) {
+                  try {
+                    await res.body?.cancel();
+                  } catch {}
+                  failed += 1;
+                  logError(`查询 ${check.name} 失败：HTTP ${res.status}，耗时 ${ms} ms。`);
+                  continue;
+                }
+
+                let rows;
+                try {
+                  rows = await res.json();
+                } catch {
+                  failed += 1;
+                  logError(`查询 ${check.name} 失败：HTTP ${res.status}，耗时 ${ms} ms，响应不是合法 JSON。`);
+                  continue;
+                }
+
+                const count = Array.isArray(rows) ? rows.length : 0;
+                if (!check.valid(rows)) {
+                  failed += 1;
+                  logError(`查询 ${check.name} 失败：HTTP ${res.status}，耗时 ${ms} ms，返回 ${count} 行，结构不符合预期（期望：${check.expectation}）。`);
+                  continue;
+                }
+                log(`查询 ${check.name} 成功：HTTP ${res.status}，耗时 ${ms} ms，返回 ${count} 行。`);
+              } catch (err) {
+                const ms = Date.now() - startedAt;
+                failed += 1;
+                const kind = err?.name || 'Error';
+                // 只取错误类型和系统错误码（如 ECONNREFUSED / ENOTFOUND），不打印 message（可能带请求细节）。
+                const code = [err?.cause?.code, err?.cause?.errors?.[0]?.code, err?.code].find(
+                  (c) => typeof c === 'string' && /^[A-Z][A-Z0-9_]+$/.test(c),
+                );
+                logError(`查询 ${check.name} 失败：网络错误或超时（${kind}${code ? `，${code}` : ''}），耗时 ${ms} ms。`);
+              }
+            }
+
+            if (failed > 0) {
+              logError(`数据库保活失败：${failed}/${checks.length} 个查询未通过。`);
+              return 1;
+            }
+            log(`数据库保活成功：${checks.length}/${checks.length} 个查询通过。`);
+            return 0;
+          }
+
+          process.exitCode = await main();
+          NODE
+
+      - name: Refresh repository activity heartbeat
+        # 数据库 ping 失败也继续刷新心跳（!cancelled()），避免 Supabase 长时间异常时仓库 60 天无提交被停用。
+        # 定时触发按 30 天间隔；手动触发只有 heartbeat=true 才执行（跳过 30 天限制）。
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.heartbeat == true)) }}
+        timeout-minutes: 5
+        shell: bash
+        env:
+          # 手动触发且勾选 heartbeat=true 时为 'true'，其余（含 schedule）为 'false'
+          HEARTBEAT_FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.heartbeat == true }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { spawnSync } from 'node:child_process';
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+          import { dirname } from 'node:path';
+
+          // 仓库活跃心跳：公开仓库的 schedule 在 60 天无提交后会被 GitHub 自动停用。
+          // 定时运行且距上次心跳 >= 30 天时，才更新 .github/keepalive.txt 并提交（约每月 1 次）；
+          // workflow_dispatch 默认不动仓库，只有显式 heartbeat=true 才强制提交一次（用于验收）。
+          const HEARTBEAT_FILE = '.github/keepalive.txt';
+          const BRANCH = 'main';
+          const INTERVAL_DAYS = 30;
+          const INTERVAL_MS = INTERVAL_DAYS * 24 * 60 * 60 * 1000;
+          const FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
+          const MAX_PUSH_ATTEMPTS = 3;
+          const RETRY_DELAY_MS = 4000;
+          const COMMIT_MESSAGE = 'chore(keepalive): 刷新仓库活跃心跳 [skip ci]';
+
+          const log = (message) => console.log(`[keepalive] ${message}`);
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          function git(args, options = {}) {
+            const result = spawnSync('git', args, {
+              encoding: 'utf8',
+              stdio: options.capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+              env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+            });
+            if (result.error) throw result.error;
+            return result;
+          }
+
+          // 严格解析带时区的 ISO 8601（Z 或 ±hh:mm）；任何解析不了的内容都视为“需要刷新”，不抛异常。
+          function parseHeartbeat(raw) {
+            const text = raw.replace(/^\uFEFF/, '').trim().split(/\r?\n/)[0]?.trim() ?? '';
+            const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(text);
+            if (!match) return null;
+            const fraction = (match[2] ?? '').padEnd(3, '0').slice(0, 3);
+            const ms = Date.parse(`${match[1]}.${fraction}${match[3]}`);
+            return Number.isFinite(ms) ? ms : null;
+          }
+
+          function evaluate(force) {
+            if (force) return { due: true, reason: '手动触发要求强制执行心跳' };
+            let raw;
+            try {
+              raw = readFileSync(HEARTBEAT_FILE, 'utf8');
+            } catch (err) {
+              if (err?.code === 'ENOENT') return { due: true, reason: '心跳文件不存在' };
+              throw err;
+            }
+            const stored = parseHeartbeat(raw);
+            if (stored === null) return { due: true, reason: '心跳时间戳缺失或格式无效' };
+            const age = Date.now() - stored;
+            if (age >= INTERVAL_MS) {
+              return { due: true, reason: `距上次心跳约 ${(age / 86400000).toFixed(1)} 天，已超过 ${INTERVAL_DAYS} 天` };
+            }
+            if (age < -FUTURE_TOLERANCE_MS) {
+              return { due: true, reason: '心跳时间戳超前当前时间 24 小时以上，视为无效' };
+            }
+            return { due: false, reason: `距上次心跳约 ${(Math.max(0, age) / 86400000).toFixed(1)} 天，未到 ${INTERVAL_DAYS} 天` };
+          }
+
+          async function main() {
+            const eventName = process.env.GITHUB_EVENT_NAME ?? '';
+            const forced = eventName === 'workflow_dispatch' && process.env.HEARTBEAT_FORCE === 'true';
+            if (eventName !== 'schedule' && !forced) {
+              log('本次触发不要求心跳提交（手动触发需勾选 heartbeat=true），跳过。');
+              return 0;
+            }
+            const ref = process.env.GITHUB_REF;
+            if (ref && ref !== `refs/heads/${BRANCH}`) {
+              log(`当前 GITHUB_REF=${ref}，不是 refs/heads/${BRANCH}；为避免推错分支已中止。`);
+              return 1;
+            }
+
+            const initial = evaluate(forced);
+            if (!initial.due) {
+              log(`心跳仍有效（${initial.reason}），本次无需提交。`);
+              return 0;
+            }
+            log(`需要刷新仓库活跃心跳：${initial.reason}。`);
+
+            let result = git(['config', 'user.name', 'github-actions[bot]']);
+            if (result.status !== 0) {
+              log('git 身份配置失败（user.name）。');
+              return 1;
+            }
+            result = git(['config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com']);
+            if (result.status !== 0) {
+              log('git 身份配置失败（user.email）。');
+              return 1;
+            }
+
+            for (let attempt = 1; attempt <= MAX_PUSH_ATTEMPTS; attempt += 1) {
+              const nowIso = new Date().toISOString();
+              mkdirSync(dirname(HEARTBEAT_FILE), { recursive: true });
+              writeFileSync(HEARTBEAT_FILE, `${nowIso}\n`, 'utf8');
+              log(`写入新心跳时间戳 ${nowIso}（第 ${attempt}/${MAX_PUSH_ATTEMPTS} 次尝试）。`);
+
+              result = git(['add', '--', HEARTBEAT_FILE]);
+              if (result.status !== 0) {
+                log('git add 失败。');
+                return 1;
+              }
+
+              const staged = git(['diff', '--cached', '--quiet', '--', HEARTBEAT_FILE]);
+              if (staged.status === 0) {
+                log('心跳文件与 HEAD 内容一致，复用已有提交。');
+              } else if (staged.status === 1) {
+                result = git(['commit', '-m', COMMIT_MESSAGE, '--', HEARTBEAT_FILE]);
+                if (result.status !== 0) {
+                  log('git commit 失败。');
+                  return 1;
+                }
+              } else {
+                log('git diff 检查失败。');
+                return 1;
+              }
+
+              const push = git(['push', 'origin', `HEAD:${BRANCH}`], { capture: true });
+              if (push.stdout) process.stdout.write(push.stdout);
+              if (push.stderr) process.stderr.write(push.stderr);
+              if (push.status === 0) {
+                log(`心跳已推送到 ${BRANCH}，仓库活跃计时已刷新。`);
+                return 0;
+              }
+              if (attempt === MAX_PUSH_ATTEMPTS) break;
+
+              log(`推送未成功，${RETRY_DELAY_MS / 1000} 秒后拉取最新 ${BRANCH} 重试（不会强推）。`);
+              await sleep(RETRY_DELAY_MS);
+
+              // 常见原因是期间有人推送导致非快进：拉取最新 main，丢弃本地未推送的提交，
+              // 基于最新 main 重新生成一次心跳提交再推；绝不 force push，也不改写远端历史。
+              const fetch = git(['fetch', 'origin', `+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}`], { capture: true });
+              if (fetch.stdout) process.stdout.write(fetch.stdout);
+              if (fetch.stderr) process.stderr.write(fetch.stderr);
+              if (fetch.status !== 0) {
+                log('拉取最新 main 失败，保留本地提交并重试推送。');
+                continue;
+              }
+              result = git(['reset', '--hard', `origin/${BRANCH}`]);
+              if (result.status !== 0) {
+                log('重置到最新 main 失败。');
+                return 1;
+              }
+
+              const latest = evaluate(forced);
+              if (!latest.due) {
+                log(`远端心跳已是最新（${latest.reason}），无需再次推送。`);
+                return 0;
+              }
+              log(`远端心跳仍需刷新（${latest.reason}），基于最新 main 重新提交。`);
+            }
+
+            log(`心跳推送连续 ${MAX_PUSH_ATTEMPTS} 次失败，仓库活跃计时未能刷新。`);
+            return 1;
+          }
+
+          process.exitCode = await main();
+          NODE

@@ -222,7 +222,7 @@ export function Editor({ data, onChange, onToast, cloudReady = true, sync, conne
   };
 
   const cloudLabel = !cloudReady
-    ? '云端读取失败，先不写入'
+    ? '云端未连接，先不同步'
     : sync?.status === 'saving'
       ? '正在保存到云端…'
       : sync?.status === 'pending'
@@ -336,7 +336,7 @@ export function Editor({ data, onChange, onToast, cloudReady = true, sync, conne
                     ? `正常${connection.latency ? `（${connection.latency} ms）` : ''}`
                     : connection.state === 'probing'
                       ? '检测中…'
-                      : `未连接，正在自动重试（第 ${connection.attempts} 次）`}
+                      : `云端未连接，正在自动重试（第 ${connection.attempts} 次）`}
                 </p>
               )}
               <p className="hint">

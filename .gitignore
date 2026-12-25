@@ -24,6 +24,9 @@ dist-conn/
 docs/preview/
 docs/qr/
 
+# 完整备份（含真实内容 / 照片 / 音乐，只留本机，绝不进公开仓库）
+backups/
+
 # Capacitor 安卓工程的本地构建产物
 android/.gradle/
 android/app/build/

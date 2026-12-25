@@ -85,6 +85,17 @@ export interface CloudProbe {
   status: number;
 }
 
+/** 把浏览器里含糊的 Failed to fetch 换成能指导下一步的描述 */
+export function cloudErrorText(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  if (/Failed to fetch|NetworkError|Load failed|fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(raw)) {
+    return typeof navigator !== 'undefined' && navigator.onLine === false
+      ? '本机当前离线，恢复网络后会自动重试'
+      : '连不上云端（可能项目已暂停，或网络暂时不通）';
+  }
+  return raw;
+}
+
 /** 网络诊断：测一次读写往返，判断是网络问题还是配置问题 */
 export async function probeCloud(timeoutMs = 4000): Promise<CloudProbe> {
   if (!cloudEnabled) return { ok: false, ms: 0, message: '未配置云端', status: 0 };
@@ -105,10 +116,15 @@ export async function probeCloud(timeoutMs = 4000): Promise<CloudProbe> {
   } catch (e) {
     const ms = Date.now() - t0;
     const aborted = (e as Error)?.name === 'AbortError';
+    const message = aborted
+      ? `连接超时（>${timeoutMs}ms），云端暂时没有响应`
+      : typeof navigator !== 'undefined' && navigator.onLine === false
+        ? '本机当前离线，恢复网络后会自动重试'
+        : '连不上云端服务（可能项目已暂停、地址失效，或当前网络拦截了 Supabase）';
     return {
       ok: false,
       ms,
-      message: aborted ? `连接超时（>${timeoutMs}ms）` : `网络不通：${e instanceof Error ? e.message : String(e)}`,
+      message,
       status: 0,
     };
   } finally {

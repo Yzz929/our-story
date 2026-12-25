@@ -1,7 +1,7 @@
 {
   "name": "our-story",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
@@ -9,7 +9,8 @@
     "prebuild": "node scripts/sync-music.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "backup": "node scripts/backup-cloud.mjs"
   },
   "dependencies": {
     "@capacitor/app": "^8.1.2",
